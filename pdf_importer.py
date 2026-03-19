@@ -1,6 +1,6 @@
 """
-PDF family tree importer — uses the Claude API (Files API + vision) to extract
-family members and relationships from an uploaded PDF.
+Family tree importer — uses the Claude API (Files API + vision) to extract
+family members and relationships from a PDF or photo (JPEG, PNG, WEBP, GIF).
 
 Requirements:
     pip install anthropic>=0.49.0
@@ -9,6 +9,7 @@ Usage:
     from pdf_importer import PDFImporter
     importer = PDFImporter(api_key="sk-ant-...")   # or set ANTHROPIC_API_KEY env var
     result = importer.extract("family_tree.pdf", progress_cb=print)
+    result = importer.extract("photo.jpg", progress_cb=print)
     # result.members, result.parent_child, result.spouses
 """
 
@@ -82,8 +83,21 @@ Rules:
 # Importer
 # ---------------------------------------------------------------------------
 
+# Supported file extensions → MIME types
+_MIME_TYPES: dict[str, str] = {
+    ".pdf":  "application/pdf",
+    ".jpg":  "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png":  "image/png",
+    ".webp": "image/webp",
+    ".gif":  "image/gif",
+}
+
+SUPPORTED_EXTENSIONS = list(_MIME_TYPES.keys())
+
+
 class PDFImporter:
-    """Extract a family tree from a PDF using Claude claude-opus-4-6 vision."""
+    """Extract a family tree from a PDF or image using Claude claude-opus-4-6 vision."""
 
     def __init__(self, api_key: str | None = None):
         key = api_key or os.environ.get("ANTHROPIC_API_KEY")
@@ -97,23 +111,30 @@ class PDFImporter:
     # Public
     # ------------------------------------------------------------------
 
-    def extract(self, pdf_path: str, progress_cb=None) -> ExtractedFamilyTree:
-        """Upload *pdf_path* to the Files API and ask Claude to extract the tree.
+    def extract(self, file_path: str, progress_cb=None) -> ExtractedFamilyTree:
+        """Upload a PDF or image to the Files API and ask Claude to extract the tree.
 
         Args:
-            pdf_path: Path to the local PDF file.
+            file_path: Path to a PDF, JPEG, PNG, WEBP, or GIF file.
             progress_cb: Optional callable(message: str) for status updates.
 
         Returns:
             ExtractedFamilyTree with .members, .parent_child, .spouses.
         """
-        path = Path(pdf_path)
+        path = Path(file_path)
         if not path.exists():
-            raise FileNotFoundError(f"PDF not found: {pdf_path}")
+            raise FileNotFoundError(f"File not found: {file_path}")
+        ext = path.suffix.lower()
+        if ext not in _MIME_TYPES:
+            raise ValueError(
+                f"Unsupported file type '{ext}'. "
+                f"Supported: {', '.join(SUPPORTED_EXTENSIONS)}"
+            )
 
-        file_id = self._upload(path, progress_cb)
+        mime = _MIME_TYPES[ext]
+        file_id = self._upload(path, mime, progress_cb)
         try:
-            return self._analyze(file_id, progress_cb)
+            return self._analyze(file_id, mime, progress_cb)
         finally:
             self._delete(file_id)
 
@@ -121,18 +142,24 @@ class PDFImporter:
     # Private helpers
     # ------------------------------------------------------------------
 
-    def _upload(self, path: Path, progress_cb) -> str:
+    def _upload(self, path: Path, mime: str, progress_cb) -> str:
         if progress_cb:
             progress_cb(f"Uploading {path.name} to Claude…")
         with open(path, "rb") as f:
             uploaded = self._client.beta.files.upload(
-                file=(path.name, f, "application/pdf"),
+                file=(path.name, f, mime),
             )
         return uploaded.id
 
-    def _analyze(self, file_id: str, progress_cb) -> ExtractedFamilyTree:
+    def _analyze(self, file_id: str, mime: str, progress_cb) -> ExtractedFamilyTree:
         if progress_cb:
             progress_cb("Claude is reading the family tree…")
+
+        # PDFs use the "document" block; images use the "image" block
+        if mime == "application/pdf":
+            file_block = {"type": "document", "source": {"type": "file", "file_id": file_id}}
+        else:
+            file_block = {"type": "image", "source": {"type": "file", "file_id": file_id}}
 
         response = self._client.beta.messages.create(
             model="claude-opus-4-6",
@@ -142,10 +169,7 @@ class PDFImporter:
             messages=[{
                 "role": "user",
                 "content": [
-                    {
-                        "type": "document",
-                        "source": {"type": "file", "file_id": file_id},
-                    },
+                    file_block,
                     {"type": "text", "text": _EXTRACTION_PROMPT},
                 ],
             }],

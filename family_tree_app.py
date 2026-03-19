@@ -519,7 +519,7 @@ class PDFImportDialog(tk.Toplevel):
 
     def __init__(self, parent, on_confirm):
         super().__init__(parent)
-        self.title("Import Family Tree from PDF")
+        self.title("Import Family Tree from PDF or Photo")
         self.geometry("520x420")
         self.resizable(False, False)
         self._on_confirm = on_confirm
@@ -584,8 +584,13 @@ class PDFImportDialog(tk.Toplevel):
 
     def _browse(self):
         path = filedialog.askopenfilename(
-            title="Select family tree PDF",
-            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
+            title="Select family tree PDF or photo",
+            filetypes=[
+                ("Supported files", "*.pdf *.jpg *.jpeg *.png *.webp *.gif"),
+                ("PDF files", "*.pdf"),
+                ("Images", "*.jpg *.jpeg *.png *.webp *.gif"),
+                ("All files", "*.*"),
+            ],
         )
         if path:
             self._path_var.set(path)
@@ -705,7 +710,7 @@ class FamilyTreeApp(tk.Tk):
         file_menu.add_separator()
         file_menu.add_command(label="Export JSON…", command=self._export)
         file_menu.add_command(label="Import JSON…", command=self._import)
-        file_menu.add_command(label="Import from PDF (AI)…", command=self._import_pdf)
+        file_menu.add_command(label="Import from PDF / Photo (AI)…", command=self._import_pdf)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.quit)
         menubar.add_cascade(label="File", menu=file_menu)
