@@ -4,11 +4,19 @@ Features: add/edit/delete members, visualize tree, search, import/export JSON.
 """
 
 import json
+import os
+import threading
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 import uuid
 from dataclasses import dataclass, field, asdict
 from typing import Optional
+
+try:
+    from pdf_importer import PDFImporter, ExtractedFamilyTree as _ExtractedPDF
+    _PDF_IMPORT_AVAILABLE = True
+except ImportError:
+    _PDF_IMPORT_AVAILABLE = False
 
 
 # ---------------------------------------------------------------------------
@@ -503,6 +511,171 @@ class TreeCanvas(tk.Canvas):
 
 
 # ---------------------------------------------------------------------------
+# PDF Import dialog
+# ---------------------------------------------------------------------------
+
+class PDFImportDialog(tk.Toplevel):
+    """Three-phase dialog: configure → progress → preview/confirm."""
+
+    def __init__(self, parent, on_confirm):
+        super().__init__(parent)
+        self.title("Import Family Tree from PDF")
+        self.geometry("520x420")
+        self.resizable(False, False)
+        self._on_confirm = on_confirm
+        self._result = None
+        self._thread = None
+        self._build()
+        self.grab_set()
+
+    # ------------------------------------------------------------------
+    # Build UI
+    # ------------------------------------------------------------------
+
+    def _build(self):
+        pad = {"padx": 10, "pady": 4}
+
+        # --- PDF path ---
+        tk.Label(self, text="PDF file:", anchor="w").grid(row=0, column=0, sticky="w", **pad)
+        path_frame = tk.Frame(self)
+        path_frame.grid(row=0, column=1, sticky="ew", **pad)
+        self._path_var = tk.StringVar()
+        tk.Entry(path_frame, textvariable=self._path_var, width=36).pack(side="left")
+        tk.Button(path_frame, text="Browse…", command=self._browse).pack(side="left", padx=4)
+
+        # --- API key ---
+        tk.Label(self, text="API key:", anchor="w").grid(row=1, column=0, sticky="w", **pad)
+        self._key_var = tk.StringVar(value=os.environ.get("ANTHROPIC_API_KEY", ""))
+        key_entry = tk.Entry(self, textvariable=self._key_var, width=44, show="•")
+        key_entry.grid(row=1, column=1, sticky="ew", **pad)
+
+        tk.Label(
+            self,
+            text="Leave blank to use ANTHROPIC_API_KEY environment variable.",
+            fg="gray", font=("Arial", 8),
+        ).grid(row=2, column=1, sticky="w", padx=10)
+
+        # --- Log / progress area ---
+        tk.Label(self, text="Progress:", anchor="w").grid(row=3, column=0, sticky="nw", padx=10, pady=(12, 0))
+        log_frame = tk.Frame(self)
+        log_frame.grid(row=3, column=1, sticky="nsew", padx=10, pady=(12, 4))
+        self._log = tk.Text(log_frame, height=8, width=50, state="disabled",
+                            bg="#f8f8f8", relief="sunken")
+        sb = ttk.Scrollbar(log_frame, command=self._log.yview)
+        self._log.configure(yscrollcommand=sb.set)
+        self._log.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+
+        # --- Buttons ---
+        btn_frame = tk.Frame(self)
+        btn_frame.grid(row=4, column=0, columnspan=2, pady=10)
+        self._start_btn = tk.Button(btn_frame, text="Start Import", width=14, command=self._start)
+        self._start_btn.pack(side="left", padx=6)
+        self._confirm_btn = tk.Button(btn_frame, text="Add to Tree", width=14,
+                                      command=self._confirm, state="disabled")
+        self._confirm_btn.pack(side="left", padx=6)
+        tk.Button(btn_frame, text="Cancel", width=10, command=self.destroy).pack(side="left", padx=6)
+
+        self.columnconfigure(1, weight=1)
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _browse(self):
+        path = filedialog.askopenfilename(
+            title="Select family tree PDF",
+            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
+        )
+        if path:
+            self._path_var.set(path)
+
+    def _log_msg(self, msg: str):
+        """Append a line to the log (safe to call from any thread)."""
+        def _append():
+            self._log.configure(state="normal")
+            self._log.insert("end", msg + "\n")
+            self._log.see("end")
+            self._log.configure(state="disabled")
+        self.after(0, _append)
+
+    # ------------------------------------------------------------------
+    # Import workflow
+    # ------------------------------------------------------------------
+
+    def _start(self):
+        if not _PDF_IMPORT_AVAILABLE:
+            messagebox.showerror(
+                "Missing dependency",
+                "The 'anthropic' package is required for PDF import.\n\n"
+                "Install it with:\n  pip install anthropic>=0.49.0",
+                parent=self,
+            )
+            return
+
+        pdf_path = self._path_var.get().strip()
+        if not pdf_path:
+            messagebox.showerror("Error", "Please select a PDF file.", parent=self)
+            return
+
+        api_key = self._key_var.get().strip() or None
+
+        self._start_btn.configure(state="disabled")
+        self._confirm_btn.configure(state="disabled")
+        self._log_msg("Starting import…")
+
+        self._thread = threading.Thread(
+            target=self._run_import,
+            args=(pdf_path, api_key),
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run_import(self, pdf_path: str, api_key: str | None):
+        """Runs in a background thread."""
+        try:
+            importer = PDFImporter(api_key=api_key)
+            result = importer.extract(pdf_path, progress_cb=self._log_msg)
+            self.after(0, self._import_done, result)
+        except Exception as exc:
+            self.after(0, self._import_error, str(exc))
+
+    def _import_done(self, result):
+        self._result = result
+        n_members = len(result.members)
+        n_pc = len(result.parent_child)
+        n_sp = len(result.spouses)
+        self._log_msg(
+            f"\n✓ Found {n_members} member(s), "
+            f"{n_pc} parent-child link(s), "
+            f"{n_sp} spouse pair(s)."
+        )
+        if result.members:
+            self._log_msg("\nMembers detected:")
+            for m in result.members:
+                line = f"  • {m.name}"
+                if m.birth_date:
+                    line += f" (b. {m.birth_date}"
+                    if m.death_date:
+                        line += f" – d. {m.death_date}"
+                    line += ")"
+                self._log_msg(line)
+            self._confirm_btn.configure(state="normal")
+        else:
+            self._log_msg("No members were found. Try a clearer PDF.")
+        self._start_btn.configure(state="normal")
+
+    def _import_error(self, msg: str):
+        self._log_msg(f"\n✗ Error: {msg}")
+        self._start_btn.configure(state="normal")
+
+    def _confirm(self):
+        if self._result:
+            self._on_confirm(self._result)
+            self.destroy()
+
+
+# ---------------------------------------------------------------------------
 # Main application
 # ---------------------------------------------------------------------------
 
@@ -532,6 +705,7 @@ class FamilyTreeApp(tk.Tk):
         file_menu.add_separator()
         file_menu.add_command(label="Export JSON…", command=self._export)
         file_menu.add_command(label="Import JSON…", command=self._import)
+        file_menu.add_command(label="Import from PDF (AI)…", command=self._import_pdf)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.quit)
         menubar.add_cascade(label="File", menu=file_menu)
@@ -690,6 +864,51 @@ class FamilyTreeApp(tk.Tk):
 
     def _import(self):
         self._open()
+
+    def _import_pdf(self):
+        def on_confirm(result):
+            """Merge extracted members and relationships into the live tree."""
+            # Map extracted names → new Person ids
+            name_to_id: dict[str, str] = {}
+            added = 0
+            for m in result.members:
+                if not m.name:
+                    continue
+                p = self.family_tree.add_person(
+                    name=m.name,
+                    birth_date=m.birth_date,
+                    death_date=m.death_date,
+                    gender=m.gender,
+                    notes=m.notes,
+                )
+                name_to_id[m.name] = p.id
+                added += 1
+
+            linked_pc = 0
+            for parent_name, child_name in result.parent_child:
+                pid = name_to_id.get(parent_name)
+                cid = name_to_id.get(child_name)
+                if pid and cid:
+                    self.family_tree.link_parent_child(pid, cid)
+                    linked_pc += 1
+
+            linked_sp = 0
+            for p1_name, p2_name in result.spouses:
+                id1 = name_to_id.get(p1_name)
+                id2 = name_to_id.get(p2_name)
+                if id1 and id2:
+                    self.family_tree.link_spouse(id1, id2)
+                    linked_sp += 1
+
+            self._refresh_tree()
+            messagebox.showinfo(
+                "Import complete",
+                f"Added {added} member(s), "
+                f"{linked_pc} parent-child link(s), "
+                f"{linked_sp} spouse pair(s).",
+            )
+
+        PDFImportDialog(self, on_confirm=on_confirm)
 
     # ------------------------------------------------------------------
     # Member operations
