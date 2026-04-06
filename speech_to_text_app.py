@@ -36,6 +36,21 @@ try:
 except ImportError:
     _OPENAI_AVAILABLE = False
 
+try:
+    from pynput import keyboard as pynput_keyboard
+
+    _PYNPUT_AVAILABLE = True
+except ImportError:
+    _PYNPUT_AVAILABLE = False
+
+try:
+    import pystray
+    from PIL import Image
+
+    _TRAY_AVAILABLE = True
+except ImportError:
+    _TRAY_AVAILABLE = False
+
 WHISPER_MODELS = ["tiny", "base", "small", "medium", "large"]
 DEFAULT_MODEL = "base"
 SAMPLE_RATE = 16000
@@ -73,8 +88,16 @@ class SpeechToTextApp(tk.Tk):
         self._audio_frames = []
         self._model_cache = {}
         self._stream = None
+        self._pressed_keys = set()
+        self._global_ptt_active = False
+        self._kb_listener = None
+        self._tray_icon = None
 
         self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        if _PYNPUT_AVAILABLE:
+            self._start_kb_listener()
 
     def _build_ui(self):
         # --- Toolbar ---
@@ -170,12 +193,14 @@ class SpeechToTextApp(tk.Tk):
             self._record_btn.config(command="")  # disable normal click
             self._record_btn.bind("<ButtonPress-1>", self._ptt_press)
             self._record_btn.bind("<ButtonRelease-1>", self._ptt_release)
-            self._set_status("PTT mode ON — hold Record to speak")
+            self._set_status("PTT mode ON — hold Ctrl+Super to speak")
         else:
             self._ptt_btn.config(relief="raised", bg="SystemButtonFace", fg="black")
             self._record_btn.unbind("<ButtonPress-1>")
             self._record_btn.unbind("<ButtonRelease-1>")
             self._record_btn.config(command=self._toggle_record)
+            self._pressed_keys.clear()
+            self._global_ptt_active = False
             self._set_status("Ready")
 
     def _ptt_press(self, event=None):
@@ -185,6 +210,47 @@ class SpeechToTextApp(tk.Tk):
     def _ptt_release(self, event=None):
         if self._recording:
             self._stop_recording()
+
+    # --- Global keyboard PTT (Ctrl+Super) ---
+
+    def _start_kb_listener(self):
+        self._kb_listener = pynput_keyboard.Listener(
+            on_press=self._on_global_key_press,
+            on_release=self._on_global_key_release,
+        )
+        self._kb_listener.daemon = True
+        self._kb_listener.start()
+
+    def _on_global_key_press(self, key):
+        if not self._ptt_mode:
+            return
+        self._pressed_keys.add(key)
+        ctrl_held = (
+            pynput_keyboard.Key.ctrl_l in self._pressed_keys
+            or pynput_keyboard.Key.ctrl_r in self._pressed_keys
+        )
+        super_held = (
+            pynput_keyboard.Key.cmd in self._pressed_keys
+            or pynput_keyboard.Key.cmd_r in self._pressed_keys
+        )
+        if ctrl_held and super_held and not self._global_ptt_active:
+            self._global_ptt_active = True
+            self.after(0, self._ptt_press)
+
+    def _on_global_key_release(self, key):
+        self._pressed_keys.discard(key)
+        if self._global_ptt_active:
+            ctrl_held = (
+                pynput_keyboard.Key.ctrl_l in self._pressed_keys
+                or pynput_keyboard.Key.ctrl_r in self._pressed_keys
+            )
+            super_held = (
+                pynput_keyboard.Key.cmd in self._pressed_keys
+                or pynput_keyboard.Key.cmd_r in self._pressed_keys
+            )
+            if not (ctrl_held and super_held):
+                self._global_ptt_active = False
+                self.after(0, self._ptt_release)
 
     def _toggle_vibe(self):
         if not _OPENAI_AVAILABLE:
@@ -370,6 +436,46 @@ class SpeechToTextApp(tk.Tk):
 
     def _set_status(self, msg):
         self._status_var.set(msg)
+
+    # --- System tray ---
+
+    def _on_close(self):
+        if _TRAY_AVAILABLE:
+            self.withdraw()
+            if not self._tray_icon or not self._tray_icon.visible:
+                thread = threading.Thread(target=self._create_tray_icon, daemon=True)
+                thread.start()
+        else:
+            self._quit_app()
+
+    def _create_tray_icon(self):
+        image = Image.new("RGB", (64, 64), color=(76, 175, 80))
+        menu = pystray.Menu(
+            pystray.MenuItem("Show", self._tray_show),
+            pystray.MenuItem("Quit", self._tray_quit),
+        )
+        self._tray_icon = pystray.Icon("speech_to_text", image, "Speech to Text", menu)
+        self._tray_icon.run()
+
+    def _tray_show(self, icon=None, item=None):
+        self.after(0, self.deiconify)
+
+    def _tray_quit(self, icon=None, item=None):
+        if self._tray_icon:
+            self._tray_icon.stop()
+        self.after(0, self._quit_app)
+
+    def _quit_app(self):
+        if self._recording:
+            self._stop_recording()
+        if self._kb_listener:
+            self._kb_listener.stop()
+        if self._tray_icon:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+        self.destroy()
 
 
 if __name__ == "__main__":
