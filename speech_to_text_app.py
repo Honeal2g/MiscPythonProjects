@@ -3,7 +3,7 @@
 A tkinter application that records audio from the microphone and transcribes
 it using OpenAI Whisper (local). Supports standard record/stop, push-to-talk
 with auto-paste, and a Vibe Code mode that formats transcriptions into clean
-coding prompts via the Claude API.
+coding prompts via the Grok (xAI) API.
 """
 
 import os
@@ -30,11 +30,11 @@ except ImportError:
     _PYAUTOGUI_AVAILABLE = False
 
 try:
-    import anthropic
+    from openai import OpenAI
 
-    _ANTHROPIC_AVAILABLE = True
+    _OPENAI_AVAILABLE = True
 except ImportError:
-    _ANTHROPIC_AVAILABLE = False
+    _OPENAI_AVAILABLE = False
 
 WHISPER_MODELS = ["tiny", "base", "small", "medium", "large"]
 DEFAULT_MODEL = "base"
@@ -187,19 +187,19 @@ class SpeechToTextApp(tk.Tk):
             self._stop_recording()
 
     def _toggle_vibe(self):
-        if not _ANTHROPIC_AVAILABLE:
+        if not _OPENAI_AVAILABLE:
             messagebox.showwarning(
                 "Missing Dependency",
-                "The 'anthropic' package is not installed.\n\n"
-                "Install with: pip install anthropic",
+                "The 'openai' package is not installed.\n\n"
+                "Install with: pip install openai",
             )
             return
 
-        if not os.environ.get("ANTHROPIC_API_KEY"):
+        if not os.environ.get("XAI_API_KEY"):
             messagebox.showwarning(
                 "API Key Missing",
-                "ANTHROPIC_API_KEY environment variable is not set.\n\n"
-                "Vibe Code mode requires a valid API key to format prompts.",
+                "XAI_API_KEY environment variable is not set.\n\n"
+                "Vibe Code mode requires a valid xAI API key to format prompts.",
             )
             return
 
@@ -298,14 +298,19 @@ class SpeechToTextApp(tk.Tk):
 
     def _format_prompt(self, raw_text):
         try:
-            client = anthropic.Anthropic()
-            response = client.messages.create(
-                model="claude-haiku-4-5-20251001",
-                max_tokens=1024,
-                system=VIBE_SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": raw_text}],
+            client = OpenAI(
+                api_key=os.environ.get("XAI_API_KEY"),
+                base_url="https://api.x.ai/v1",
             )
-            return response.content[0].text.strip()
+            response = client.chat.completions.create(
+                model="grok-3-mini-fast",
+                max_tokens=1024,
+                messages=[
+                    {"role": "system", "content": VIBE_SYSTEM_PROMPT},
+                    {"role": "user", "content": raw_text},
+                ],
+            )
+            return response.choices[0].message.content.strip()
         except Exception:
             return raw_text  # fall back to raw transcription
 
