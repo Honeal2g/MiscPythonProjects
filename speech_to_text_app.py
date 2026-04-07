@@ -99,6 +99,19 @@ class SpeechToTextApp(tk.Tk):
         if _PYNPUT_AVAILABLE:
             self._start_kb_listener()
 
+        # Show warnings for missing optional deps at startup
+        missing = []
+        if not _PYNPUT_AVAILABLE:
+            missing.append("pynput (global PTT hotkey)")
+        if not _TRAY_AVAILABLE:
+            missing.append("pystray/Pillow (system tray)")
+        if not _PYAUTOGUI_AVAILABLE:
+            missing.append("pyautogui (auto-paste)")
+        if missing:
+            self.after(500, lambda: self._set_status(
+                "Missing optional deps: " + ", ".join(missing)
+            ))
+
     def _build_ui(self):
         # --- Toolbar ---
         toolbar = ttk.Frame(self)
@@ -221,18 +234,26 @@ class SpeechToTextApp(tk.Tk):
         self._kb_listener.daemon = True
         self._kb_listener.start()
 
+    def _is_super_key(self, key):
+        return key in (
+            pynput_keyboard.Key.cmd,
+            pynput_keyboard.Key.cmd_l,
+            pynput_keyboard.Key.cmd_r,
+        )
+
+    def _is_ctrl_key(self, key):
+        return key in (
+            pynput_keyboard.Key.ctrl,
+            pynput_keyboard.Key.ctrl_l,
+            pynput_keyboard.Key.ctrl_r,
+        )
+
     def _on_global_key_press(self, key):
         if not self._ptt_mode:
             return
         self._pressed_keys.add(key)
-        ctrl_held = (
-            pynput_keyboard.Key.ctrl_l in self._pressed_keys
-            or pynput_keyboard.Key.ctrl_r in self._pressed_keys
-        )
-        super_held = (
-            pynput_keyboard.Key.cmd in self._pressed_keys
-            or pynput_keyboard.Key.cmd_r in self._pressed_keys
-        )
+        ctrl_held = any(self._is_ctrl_key(k) for k in self._pressed_keys)
+        super_held = any(self._is_super_key(k) for k in self._pressed_keys)
         if ctrl_held and super_held and not self._global_ptt_active:
             self._global_ptt_active = True
             self.after(0, self._ptt_press)
@@ -240,14 +261,8 @@ class SpeechToTextApp(tk.Tk):
     def _on_global_key_release(self, key):
         self._pressed_keys.discard(key)
         if self._global_ptt_active:
-            ctrl_held = (
-                pynput_keyboard.Key.ctrl_l in self._pressed_keys
-                or pynput_keyboard.Key.ctrl_r in self._pressed_keys
-            )
-            super_held = (
-                pynput_keyboard.Key.cmd in self._pressed_keys
-                or pynput_keyboard.Key.cmd_r in self._pressed_keys
-            )
+            ctrl_held = any(self._is_ctrl_key(k) for k in self._pressed_keys)
+            super_held = any(self._is_super_key(k) for k in self._pressed_keys)
             if not (ctrl_held and super_held):
                 self._global_ptt_active = False
                 self.after(0, self._ptt_release)
