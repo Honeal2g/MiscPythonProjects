@@ -6,20 +6,18 @@ transcribes it using OpenAI Whisper (local). Features dual-mode UI
 (Ctrl+Super), Vibe Code mode via Grok API, and system tray integration.
 """
 
+import math
 import os
 import sys
 import threading
 import time as _time
 
-from PySide6.QtCore import (
-    Qt, QTimer, Signal, QObject, QPropertyAnimation, QEasingCurve, Property,
-    QSize, QPoint,
-)
-from PySide6.QtGui import QIcon, QColor, QPainter, QFont, QAction, QPalette, QPixmap
+from PySide6.QtCore import Qt, QTimer, Signal, QObject, QSize
+from PySide6.QtGui import QIcon, QColor, QPainter, QAction, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QComboBox, QPlainTextEdit, QSystemTrayIcon,
-    QMenu, QProgressBar, QSizePolicy, QMessageBox, QFrame,
+    QMenu, QMessageBox, QFrame,
 )
 
 try:
@@ -51,10 +49,30 @@ try:
 except ImportError:
     _PYNPUT_AVAILABLE = False
 
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
 WHISPER_MODELS = ["tiny", "base", "small", "medium", "large"]
 DEFAULT_MODEL = "base"
 SAMPLE_RATE = 16000
+MIN_RECORDING_SEC = 0.1
+AUDIO_LEVEL_SCALE = 10.0
+METER_MIN_THRESHOLD = 0.01
+METER_DANGER_THRESHOLD = 0.8
 
+EXPANDED_SIZE = (550, 480)
+COMPACT_SIZE = (380, 60)
+MIN_EXPANDED_SIZE = (450, 350)
+
+REC_TIMER_MS = 100
+LEVEL_POLL_MS = 50
+PULSE_ANIM_MS = 50
+PASTE_DELAY_MS = 100
+STATUS_RESET_MS = 2000
+
+VIBE_API_MODEL = "grok-3-mini-fast"
+VIBE_MAX_TOKENS = 1024
 VIBE_SYSTEM_PROMPT = (
     "You are a prompt formatter for AI coding tools. Take the user's spoken "
     "transcription and rewrite it as a clean, well-structured coding prompt. "
@@ -216,17 +234,6 @@ def build_stylesheet(t):
         border: 1px solid {t['border']};
         selection-background-color: {t['accent']};
     }}
-    QProgressBar {{
-        background-color: {t['surface']};
-        border: 1px solid {t['border']};
-        border-radius: 4px;
-        height: 8px;
-        text-align: center;
-    }}
-    QProgressBar::chunk {{
-        background-color: {t['accent']};
-        border-radius: 3px;
-    }}
     QFrame#separator {{
         background-color: {t['border']};
         max-height: 1px;
@@ -253,9 +260,6 @@ class SignalBridge(QObject):
     status_changed = Signal(str)
     transcription_done = Signal(str)
     transcription_error = Signal(str)
-    recording_started = Signal()
-    recording_stopped = Signal()
-    audio_level = Signal(float)
 
 
 # ---------------------------------------------------------------------------
@@ -282,14 +286,13 @@ class AudioLevelMeter(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
-        # Background
         painter.setBrush(QColor(self._theme["surface"]))
         painter.setPen(QColor(self._theme["border"]))
         painter.drawRoundedRect(0, 0, w, h, 4, 4)
-        # Level fill
-        if self._level > 0.01:
+        if self._level > METER_MIN_THRESHOLD:
             fill_w = int(w * self._level)
-            color = self._theme["accent"] if self._level < 0.8 else self._theme["danger"]
+            color = (self._theme["accent"] if self._level < METER_DANGER_THRESHOLD
+                     else self._theme["danger"])
             painter.setBrush(QColor(color))
             painter.setPen(Qt.NoPen)
             painter.drawRoundedRect(0, 0, fill_w, h, 4, 4)
@@ -307,9 +310,8 @@ class PulseIndicator(QWidget):
         self._active = False
         self._theme = DARK_THEME
         self.setFixedSize(14, 14)
-
         self._timer = QTimer(self)
-        self._timer.setInterval(50)
+        self._timer.setInterval(PULSE_ANIM_MS)
         self._timer.timeout.connect(self._animate)
         self._phase = 0.0
 
@@ -328,7 +330,6 @@ class PulseIndicator(QWidget):
         self.update()
 
     def _animate(self):
-        import math
         self._phase += 0.15
         self._opacity = 0.4 + 0.6 * abs(math.sin(self._phase))
         self.update()
@@ -349,6 +350,198 @@ class PulseIndicator(QWidget):
 
 
 # ---------------------------------------------------------------------------
+# Audio recorder with thread-safe frame access
+# ---------------------------------------------------------------------------
+
+class AudioRecorder:
+    """Manages audio recording with thread-safe frame accumulation."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._frames: list = []
+        self._stream = None
+        self._recording = False
+
+    @property
+    def is_recording(self) -> bool:
+        return self._recording
+
+    def start(self):
+        """Start recording. Raises on microphone failure."""
+        with self._lock:
+            self._frames = []
+        self._stream = sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=1,
+            dtype="float32",
+            callback=self._callback,
+        )
+        self._stream.start()
+        self._recording = True
+
+    def stop(self):
+        """Stop recording. Returns audio ndarray or None if too short."""
+        self._recording = False
+        try:
+            if self._stream:
+                self._stream.stop()
+                self._stream.close()
+        finally:
+            self._stream = None
+        with self._lock:
+            frames = list(self._frames)
+            self._frames = []
+        if not frames:
+            return None
+        audio = np.concatenate(frames, axis=0).flatten()
+        if len(audio) < SAMPLE_RATE * MIN_RECORDING_SEC:
+            return None
+        return audio
+
+    def get_latest_level(self) -> float:
+        """Return current RMS level (0.0-1.0) for meter display."""
+        with self._lock:
+            if not self._frames:
+                return 0.0
+            latest = self._frames[-1]
+        rms = float(np.sqrt(np.mean(latest ** 2)))
+        return min(1.0, rms * AUDIO_LEVEL_SCALE)
+
+    def _callback(self, indata, frames, time_info, status):
+        with self._lock:
+            self._frames.append(indata.copy())
+
+
+# ---------------------------------------------------------------------------
+# Transcription engine (Whisper + optional Vibe Code formatting)
+# ---------------------------------------------------------------------------
+
+class TranscriptionEngine:
+    """Handles Whisper transcription and optional Vibe Code formatting."""
+
+    def __init__(self, signals: SignalBridge):
+        self._model_cache: dict = {}
+        self._signals = signals
+
+    def transcribe_async(self, audio_data, model_name: str, vibe_mode: bool):
+        """Run transcription in a background thread."""
+        thread = threading.Thread(
+            target=self._run, args=(audio_data, model_name, vibe_mode),
+            daemon=True,
+        )
+        thread.start()
+
+    def _run(self, audio_data, model_name, vibe_mode):
+        try:
+            if model_name not in self._model_cache:
+                self._signals.status_changed.emit(f"Loading '{model_name}' model...")
+                self._model_cache[model_name] = whisper.load_model(model_name)
+            model = self._model_cache[model_name]
+
+            self._signals.status_changed.emit("Transcribing...")
+            result = model.transcribe(audio_data, fp16=False)
+            text = result["text"].strip()
+
+            if not text:
+                self._signals.transcription_done.emit("(no speech detected)")
+                return
+
+            if vibe_mode:
+                self._signals.status_changed.emit("Formatting prompt...")
+                text = self._format_prompt(text)
+
+            self._signals.transcription_done.emit(text)
+        except Exception as e:
+            self._signals.transcription_error.emit(str(e))
+
+    @staticmethod
+    def _format_prompt(raw_text: str) -> str:
+        try:
+            client = OpenAI(
+                api_key=os.environ.get("XAI_API_KEY"),
+                base_url="https://api.x.ai/v1",
+            )
+            response = client.chat.completions.create(
+                model=VIBE_API_MODEL,
+                max_tokens=VIBE_MAX_TOKENS,
+                messages=[
+                    {"role": "system", "content": VIBE_SYSTEM_PROMPT},
+                    {"role": "user", "content": raw_text},
+                ],
+            )
+            return response.choices[0].message.content.strip()
+        except Exception:
+            return raw_text
+
+
+# ---------------------------------------------------------------------------
+# Compact floating bar widget
+# ---------------------------------------------------------------------------
+
+class CompactBar(QWidget):
+    """Floating compact recording bar with its own widgets."""
+
+    def __init__(self, theme, parent=None):
+        super().__init__(parent)
+        self.setObjectName("central")
+        self.setGeometry(0, 0, *COMPACT_SIZE)
+        self._build(theme)
+
+    def _build(self, theme):
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(8)
+
+        self.pulse = PulseIndicator()
+        self.pulse.set_theme(theme)
+        layout.addWidget(self.pulse)
+
+        self.rec_btn = QPushButton("REC")
+        self.rec_btn.setObjectName("recordBtn")
+        self.rec_btn.setFixedSize(60, 34)
+        layout.addWidget(self.rec_btn)
+
+        self.meter = AudioLevelMeter()
+        self.meter.set_theme(theme)
+        layout.addWidget(self.meter, 1)
+
+        self.timer_label = QLabel("0:00")
+        self.timer_label.setObjectName("timerLabel")
+        self.timer_label.setFixedWidth(50)
+        layout.addWidget(self.timer_label)
+
+        self.copy_btn = QPushButton("\U0001f4cb")
+        self.copy_btn.setFixedSize(34, 34)
+        layout.addWidget(self.copy_btn)
+
+        self.expand_btn = QPushButton("\u2b1c")
+        self.expand_btn.setFixedSize(34, 34)
+        layout.addWidget(self.expand_btn)
+
+        self.setStyleSheet(build_stylesheet(theme))
+
+    def sync_recording_state(self, recording: bool):
+        """Update all compact widgets to match recording state."""
+        self.rec_btn.setText("STOP" if recording else "REC")
+        self.rec_btn.setObjectName("recordBtnActive" if recording else "recordBtn")
+        self.rec_btn.setStyle(self.rec_btn.style())
+        self.pulse.set_active(recording)
+        if not recording:
+            self.meter.set_level(0)
+
+    def update_timer(self, text: str):
+        self.timer_label.setText(text)
+
+    def update_level(self, level: float):
+        self.meter.set_level(level)
+
+    def apply_theme(self, theme):
+        self.pulse.set_theme(theme)
+        self.meter.set_theme(theme)
+        self.setStyleSheet(build_stylesheet(theme))
+
+
+# ---------------------------------------------------------------------------
 # Main application
 # ---------------------------------------------------------------------------
 
@@ -365,28 +558,25 @@ class SpeechToTextApp(QMainWindow):
             sys.exit(1)
 
         self._theme = DARK_THEME
-        self._recording = False
         self._ptt_mode = False
         self._vibe_mode = False
-        self._audio_frames = []
-        self._model_cache = {}
-        self._stream = None
         self._pressed_keys = set()
         self._global_ptt_active = False
         self._kb_listener = None
-        self._compact_mode = False
-        self._record_start_time = 0
-        self._expanded_size = QSize(550, 480)
+        self._record_start_time = 0.0
+        self._expanded_size = QSize(*EXPANDED_SIZE)
         self._expanded_pos = None
+        self._compact_bar = None
 
-        # Signal bridge for thread-safe updates
+        # Core components
+        self._recorder = AudioRecorder()
         self._signals = SignalBridge()
+        self._engine = TranscriptionEngine(self._signals)
+
+        # Connect signals
         self._signals.status_changed.connect(self._set_status)
         self._signals.transcription_done.connect(self._on_transcription_done)
         self._signals.transcription_error.connect(self._on_transcription_error)
-        self._signals.recording_started.connect(lambda: None)
-        self._signals.recording_stopped.connect(lambda: None)
-        self._signals.audio_level.connect(self._update_audio_level)
 
         self._setup_window()
         self._build_ui()
@@ -396,17 +586,16 @@ class SpeechToTextApp(QMainWindow):
         if _PYNPUT_AVAILABLE:
             self._start_kb_listener()
 
-        # Timer for recording duration
+        # Timers
         self._rec_timer = QTimer(self)
-        self._rec_timer.setInterval(100)
+        self._rec_timer.setInterval(REC_TIMER_MS)
         self._rec_timer.timeout.connect(self._update_timer)
 
-        # Audio level polling
         self._level_timer = QTimer(self)
-        self._level_timer.setInterval(50)
+        self._level_timer.setInterval(LEVEL_POLL_MS)
         self._level_timer.timeout.connect(self._poll_audio_level)
 
-        # Show warnings for missing deps
+        # Show warnings for missing optional deps
         missing = []
         if not _PYNPUT_AVAILABLE:
             missing.append("pynput")
@@ -422,9 +611,8 @@ class SpeechToTextApp(QMainWindow):
 
     def _setup_window(self):
         self.setWindowTitle("Speech to Text")
-        self.setMinimumSize(450, 350)
+        self.setMinimumSize(*MIN_EXPANDED_SIZE)
         self.resize(self._expanded_size)
-        self.setWindowFlags(Qt.Window)
 
     def _build_ui(self):
         central = QWidget()
@@ -434,7 +622,7 @@ class SpeechToTextApp(QMainWindow):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
 
-        # --- Top bar: title + theme toggle ---
+        # Top bar
         top_bar = QHBoxLayout()
         title = QLabel("Speech to Text")
         title.setStyleSheet("font-size: 18px; font-weight: bold;")
@@ -453,10 +641,9 @@ class SpeechToTextApp(QMainWindow):
         top_bar.addWidget(self._theme_btn)
         layout.addLayout(top_bar)
 
-        # --- Recording controls ---
+        # Recording controls
         rec_row = QHBoxLayout()
         rec_row.setSpacing(10)
-
         self._pulse = PulseIndicator()
         rec_row.addWidget(self._pulse)
 
@@ -474,10 +661,9 @@ class SpeechToTextApp(QMainWindow):
 
         self._audio_meter = AudioLevelMeter()
         rec_row.addWidget(self._audio_meter, 1)
-
         layout.addLayout(rec_row)
 
-        # --- Mode buttons ---
+        # Mode buttons
         mode_row = QHBoxLayout()
         mode_row.setSpacing(8)
 
@@ -494,23 +680,20 @@ class SpeechToTextApp(QMainWindow):
         mode_row.addWidget(self._vibe_btn)
 
         mode_row.addStretch()
-
-        lbl = QLabel("Model:")
-        mode_row.addWidget(lbl)
+        mode_row.addWidget(QLabel("Model:"))
         self._model_combo = QComboBox()
         self._model_combo.addItems(WHISPER_MODELS)
         self._model_combo.setCurrentText(DEFAULT_MODEL)
         mode_row.addWidget(self._model_combo)
-
         layout.addLayout(mode_row)
 
-        # --- Separator ---
+        # Separator
         sep = QFrame()
         sep.setObjectName("separator")
         sep.setFrameShape(QFrame.HLine)
         layout.addWidget(sep)
 
-        # --- Transcript area ---
+        # Transcript area
         self._text_area = QPlainTextEdit()
         self._text_area.setReadOnly(True)
         self._text_area.setPlaceholderText(
@@ -519,7 +702,7 @@ class SpeechToTextApp(QMainWindow):
         )
         layout.addWidget(self._text_area, 1)
 
-        # --- Bottom action bar ---
+        # Bottom action bar
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
 
@@ -534,15 +717,10 @@ class SpeechToTextApp(QMainWindow):
         action_row.addWidget(self._clear_btn)
 
         action_row.addStretch()
-
         self._status_label = QLabel("Ready")
         self._status_label.setObjectName("statusLabel")
         action_row.addWidget(self._status_label)
-
         layout.addLayout(action_row)
-
-        # --- Compact mode widget (hidden by default) ---
-        self._compact_widget = None
 
     # --- Theme ---
 
@@ -553,78 +731,43 @@ class SpeechToTextApp(QMainWindow):
     def _apply_theme(self):
         t = self._theme
         self.setStyleSheet(build_stylesheet(t))
-        self._theme_btn.setText("☀" if t["name"] == "dark" else "🌙")
+        self._theme_btn.setText("\u2600" if t["name"] == "dark" else "\U0001f319")
         self._pulse.set_theme(t)
         self._audio_meter.set_theme(t)
-        # Update tray icon color
         if hasattr(self, "_tray_icon") and self._tray_icon:
             self._tray_icon.setIcon(self._create_tray_pixmap_icon())
+        if self._compact_bar:
+            self._compact_bar.apply_theme(t)
 
     # --- Compact mode ---
 
     def _toggle_compact(self):
-        if self._compact_mode:
+        if self._compact_bar:
             self._exit_compact()
         else:
             self._enter_compact()
 
     def _enter_compact(self):
-        self._compact_mode = True
         self._expanded_size = self.size()
         self._expanded_pos = self.pos()
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
-        self.setFixedSize(380, 60)
-        # Hide expanded widgets
+        self.setFixedSize(*COMPACT_SIZE)
         self.centralWidget().hide()
-        # Build compact bar
-        self._compact_widget = QWidget(self)
-        self._compact_widget.setObjectName("central")
-        self._compact_widget.setGeometry(0, 0, 380, 60)
-        cl = QHBoxLayout(self._compact_widget)
-        cl.setContentsMargins(10, 8, 10, 8)
-        cl.setSpacing(8)
 
-        self._compact_pulse = PulseIndicator()
-        self._compact_pulse.set_theme(self._theme)
-        self._compact_pulse.set_active(self._recording)
-        cl.addWidget(self._compact_pulse)
-
-        self._compact_rec_btn = QPushButton("REC" if not self._recording else "STOP")
-        self._compact_rec_btn.setObjectName("recordBtn" if not self._recording else "recordBtnActive")
-        self._compact_rec_btn.setFixedSize(60, 34)
-        self._compact_rec_btn.clicked.connect(self._toggle_record)
-        cl.addWidget(self._compact_rec_btn)
-
-        self._compact_meter = AudioLevelMeter()
-        self._compact_meter.set_theme(self._theme)
-        cl.addWidget(self._compact_meter, 1)
-
-        self._compact_timer = QLabel("0:00")
-        self._compact_timer.setObjectName("timerLabel")
-        self._compact_timer.setFixedWidth(50)
-        cl.addWidget(self._compact_timer)
-
-        compact_copy = QPushButton("📋")
-        compact_copy.setFixedSize(34, 34)
-        compact_copy.clicked.connect(self._copy_to_clipboard)
-        cl.addWidget(compact_copy)
-
-        compact_expand = QPushButton("⬜")
-        compact_expand.setFixedSize(34, 34)
-        compact_expand.clicked.connect(self._exit_compact)
-        cl.addWidget(compact_expand)
-
-        self._compact_widget.setStyleSheet(build_stylesheet(self._theme))
-        self._compact_widget.show()
+        self._compact_bar = CompactBar(self._theme, parent=self)
+        self._compact_bar.rec_btn.clicked.connect(self._toggle_record)
+        self._compact_bar.copy_btn.clicked.connect(self._copy_to_clipboard)
+        self._compact_bar.expand_btn.clicked.connect(self._exit_compact)
+        self._compact_bar.sync_recording_state(self._recorder.is_recording)
+        self._compact_bar.show()
         self.show()
 
     def _exit_compact(self):
-        self._compact_mode = False
-        if self._compact_widget:
-            self._compact_widget.deleteLater()
-            self._compact_widget = None
+        if self._compact_bar:
+            self._compact_bar.deleteLater()
+            self._compact_bar = None
         self.setWindowFlags(Qt.Window)
-        self.setMinimumSize(450, 350)
+        self.setMinimumSize(*MIN_EXPANDED_SIZE)
         self.setMaximumSize(16777215, 16777215)
         self.resize(self._expanded_size)
         if self._expanded_pos:
@@ -659,7 +802,7 @@ class SpeechToTextApp(QMainWindow):
             self._tray_show()
 
     def _tray_show(self):
-        if self._compact_mode:
+        if self._compact_bar:
             self.show()
         else:
             self.showNormal()
@@ -670,8 +813,8 @@ class SpeechToTextApp(QMainWindow):
         self.hide()
 
     def _quit_app(self):
-        if self._recording:
-            self._stop_recording()
+        if self._recorder.is_recording:
+            self._recorder.stop()
         if self._kb_listener:
             self._kb_listener.stop()
         if self._tray_icon:
@@ -684,7 +827,7 @@ class SpeechToTextApp(QMainWindow):
         self._ptt_mode = not self._ptt_mode
         if self._ptt_mode:
             self._ptt_btn.setObjectName("pttBtnActive")
-            self._set_status("PTT ON — hold Ctrl+Win to speak")
+            self._set_status("PTT ON \u2014 hold Ctrl+Win to speak")
         else:
             self._ptt_btn.setObjectName("pttBtn")
             self._pressed_keys.clear()
@@ -694,31 +837,36 @@ class SpeechToTextApp(QMainWindow):
         self._apply_theme()
 
     def _ptt_press(self):
-        if not self._recording:
+        if not self._recorder.is_recording:
             self._start_recording()
 
     def _ptt_release(self):
-        if self._recording:
+        if self._recorder.is_recording:
             self._stop_recording()
 
     # --- Global keyboard PTT ---
 
     def _start_kb_listener(self):
-        self._kb_listener = pynput_keyboard.Listener(
-            on_press=self._on_global_key_press,
-            on_release=self._on_global_key_release,
-        )
-        self._kb_listener.daemon = True
-        self._kb_listener.start()
+        try:
+            self._kb_listener = pynput_keyboard.Listener(
+                on_press=self._on_global_key_press,
+                on_release=self._on_global_key_release,
+            )
+            self._kb_listener.daemon = True
+            self._kb_listener.start()
+        except Exception:
+            self._set_status("Global hotkey unavailable")
 
-    def _is_super_key(self, key):
+    @staticmethod
+    def _is_super_key(key):
         return key in (
             pynput_keyboard.Key.cmd,
             pynput_keyboard.Key.cmd_l,
             pynput_keyboard.Key.cmd_r,
         )
 
-    def _is_ctrl_key(self, key):
+    @staticmethod
+    def _is_ctrl_key(key):
         return key in (
             pynput_keyboard.Key.ctrl,
             pynput_keyboard.Key.ctrl_l,
@@ -765,156 +913,70 @@ class SpeechToTextApp(QMainWindow):
         self._vibe_btn.setStyle(self._vibe_btn.style())
         self._apply_theme()
 
-    # --- Recording ---
+    # --- Recording orchestration ---
 
     def _toggle_record(self):
-        if self._recording:
+        if self._recorder.is_recording:
             self._stop_recording()
         else:
             self._start_recording()
 
     def _start_recording(self):
-        self._audio_frames = []
         try:
-            self._stream = sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=1,
-                dtype="float32",
-                callback=self._audio_callback,
-            )
-            self._stream.start()
+            self._recorder.start()
         except Exception as e:
             QMessageBox.critical(self, "Recording Error",
                                  f"Could not open microphone:\n{e}")
             return
 
-        self._recording = True
         self._record_start_time = _time.time()
-        self._record_btn.setText("Stop")
-        self._record_btn.setObjectName("recordBtnActive")
-        self._record_btn.setStyle(self._record_btn.style())
-        self._apply_theme()
-        self._pulse.set_active(True)
+        self._sync_recording_ui(True)
         self._rec_timer.start()
         self._level_timer.start()
         self._set_status("Recording...")
 
-        # Update compact mode widgets
-        if self._compact_mode and hasattr(self, "_compact_rec_btn"):
-            self._compact_rec_btn.setText("STOP")
-            self._compact_rec_btn.setObjectName("recordBtnActive")
-            self._compact_rec_btn.setStyle(self._compact_rec_btn.style())
-            self._compact_pulse.set_active(True)
-
-    def _audio_callback(self, indata, frames, time_info, status):
-        self._audio_frames.append(indata.copy())
-
     def _stop_recording(self):
-        self._recording = False
-        if self._stream:
-            self._stream.stop()
-            self._stream.close()
-            self._stream = None
-
+        audio_data = self._recorder.stop()
         self._rec_timer.stop()
         self._level_timer.stop()
-        self._record_btn.setText("Record")
-        self._record_btn.setObjectName("recordBtn")
+        self._sync_recording_ui(False)
+
+        if audio_data is None:
+            self._set_status("Recording too short")
+            return
+
+        # Read model name on main thread before spawning background thread
+        model_name = self._model_combo.currentText()
+        self._record_btn.setEnabled(False)
+        self._set_status("Transcribing...")
+        self._engine.transcribe_async(audio_data, model_name, self._vibe_mode)
+
+    def _sync_recording_ui(self, recording: bool):
+        """Update all recording-related UI in both expanded and compact modes."""
+        self._record_btn.setText("Stop" if recording else "Record")
+        self._record_btn.setObjectName("recordBtnActive" if recording else "recordBtn")
         self._record_btn.setStyle(self._record_btn.style())
+        self._pulse.set_active(recording)
+        if not recording:
+            self._audio_meter.set_level(0)
+        if self._compact_bar:
+            self._compact_bar.sync_recording_state(recording)
         self._apply_theme()
-        self._pulse.set_active(False)
-        self._audio_meter.set_level(0)
-
-        if self._compact_mode and hasattr(self, "_compact_rec_btn"):
-            self._compact_rec_btn.setText("REC")
-            self._compact_rec_btn.setObjectName("recordBtn")
-            self._compact_rec_btn.setStyle(self._compact_rec_btn.style())
-            self._compact_pulse.set_active(False)
-            self._compact_meter.set_level(0)
-
-        if not self._audio_frames:
-            self._set_status("Recording too short")
-            return
-
-        audio_data = np.concatenate(self._audio_frames, axis=0).flatten()
-        if len(audio_data) < SAMPLE_RATE * 0.1:
-            self._set_status("Recording too short")
-            return
-
-        self._start_transcription(audio_data)
 
     def _update_timer(self):
         elapsed = _time.time() - self._record_start_time
-        mins = int(elapsed) // 60
-        secs = int(elapsed) % 60
-        text = f"{mins}:{secs:02d}"
+        text = f"{int(elapsed) // 60}:{int(elapsed) % 60:02d}"
         self._timer_label.setText(text)
-        if self._compact_mode and hasattr(self, "_compact_timer"):
-            self._compact_timer.setText(text)
+        if self._compact_bar:
+            self._compact_bar.update_timer(text)
 
     def _poll_audio_level(self):
-        if self._audio_frames:
-            latest = self._audio_frames[-1]
-            rms = float(np.sqrt(np.mean(latest ** 2)))
-            level = min(1.0, rms * 10)
-            self._audio_meter.set_level(level)
-            if self._compact_mode and hasattr(self, "_compact_meter"):
-                self._compact_meter.set_level(level)
-
-    def _update_audio_level(self, level):
+        level = self._recorder.get_latest_level()
         self._audio_meter.set_level(level)
+        if self._compact_bar:
+            self._compact_bar.update_level(level)
 
-    # --- Transcription ---
-
-    def _start_transcription(self, audio_data):
-        self._record_btn.setEnabled(False)
-        self._set_status("Transcribing...")
-        thread = threading.Thread(
-            target=self._run_transcription, args=(audio_data,), daemon=True
-        )
-        thread.start()
-
-    def _run_transcription(self, audio_data):
-        try:
-            model_name = self._model_combo.currentText()
-            if model_name not in self._model_cache:
-                self._signals.status_changed.emit(f"Loading '{model_name}' model...")
-                self._model_cache[model_name] = whisper.load_model(model_name)
-            model = self._model_cache[model_name]
-
-            self._signals.status_changed.emit("Transcribing...")
-            result = model.transcribe(audio_data, fp16=False)
-            text = result["text"].strip()
-
-            if not text:
-                self._signals.transcription_done.emit("(no speech detected)")
-                return
-
-            if self._vibe_mode:
-                self._signals.status_changed.emit("Formatting prompt...")
-                text = self._format_prompt(text)
-
-            self._signals.transcription_done.emit(text)
-        except Exception as e:
-            self._signals.transcription_error.emit(str(e))
-
-    def _format_prompt(self, raw_text):
-        try:
-            client = OpenAI(
-                api_key=os.environ.get("XAI_API_KEY"),
-                base_url="https://api.x.ai/v1",
-            )
-            response = client.chat.completions.create(
-                model="grok-3-mini-fast",
-                max_tokens=1024,
-                messages=[
-                    {"role": "system", "content": VIBE_SYSTEM_PROMPT},
-                    {"role": "user", "content": raw_text},
-                ],
-            )
-            return response.choices[0].message.content.strip()
-        except Exception:
-            return raw_text
+    # --- Transcription callbacks ---
 
     def _on_transcription_done(self, text):
         self._record_btn.setEnabled(True)
@@ -932,14 +994,14 @@ class SpeechToTextApp(QMainWindow):
     # --- Auto-paste ---
 
     def _auto_paste(self, text):
-        clipboard = QApplication.clipboard()
-        clipboard.setText(text)
+        QApplication.clipboard().setText(text)
         if _PYAUTOGUI_AVAILABLE:
-            QTimer.singleShot(100, self._simulate_paste)
+            QTimer.singleShot(PASTE_DELAY_MS, self._simulate_paste)
         else:
             self._set_status("Copied to clipboard")
 
-    def _simulate_paste(self):
+    @staticmethod
+    def _simulate_paste():
         try:
             pyautogui.hotkey("ctrl", "v")
         except Exception:
@@ -953,7 +1015,7 @@ class SpeechToTextApp(QMainWindow):
             return
         QApplication.clipboard().setText(text)
         self._set_status("Copied to clipboard")
-        QTimer.singleShot(2000, lambda: self._set_status("Ready"))
+        QTimer.singleShot(STATUS_RESET_MS, lambda: self._set_status("Ready"))
 
     def _clear_text(self):
         self._text_area.clear()
